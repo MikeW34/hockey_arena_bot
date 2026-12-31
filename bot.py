@@ -1,10 +1,13 @@
 """Хоккейный Telegram-бот — главный файл."""
 
 import asyncio
+import html
 import logging
+import random
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -13,18 +16,24 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 import duel_math
 import game
 import storage
-from config import BOT_TOKEN, BREAK_SECONDS, PERIOD_SECONDS, VIRTUAL_MINUTES
+from config import (BOT_TOKEN, BREAK_SECONDS, EPISODE_DELAY_SECONDS,
+                    PERIOD_SECONDS, VIRTUAL_MINUTES)
 from leagues import LEAGUES, LEAGUE_ORDER, available_leagues
 from match import MatchEngine
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("hockey")
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 
 # user_id -> asyncio.Task матча
 active_matches: dict[int, asyncio.Task] = {}
+
+
+def esc(value) -> str:
+    """Экранирует пользовательский текст для HTML-разметки Telegram."""
+    return html.escape(str(value if value is not None else ""))
 
 
 # ============================================================ состояния
@@ -81,8 +90,8 @@ def roster_text(team: dict) -> str:
     """Текст состава команды (основа + запас)."""
     main = game.main_squad(team)
     bench = game.bench(team)
-    lines = [f"🏒 <b>{team['name'].upper()}</b>",
-             f"👤 Тренер: {team['coach']}", "",
+    lines = [f"🏒 <b>{esc(team['name']).upper()}</b>",
+             f"👤 Тренер: {esc(team['coach'])}", "",
              f"🔴 <b>ОСНОВНОЙ СОСТАВ ({len(main)} игроков)</b>", ""]
 
     for title, pos, emoji in (("Вратари", "вратарь", "🥅"),
@@ -92,13 +101,14 @@ def roster_text(team: dict) -> str:
         if group:
             lines.append(f"{emoji} <b>{title}:</b>")
             for p in group:
-                lines.append(f"#{p['number']} {p['name']} {p['surname']} {game.RARITY_EMOJI.get(p.get('rarity', 'бронза'), '')}")
+                lines.append(f"#{p['number']} {esc(p['name'])} {esc(p['surname'])} "
+                             f"{game.RARITY_EMOJI.get(p.get('rarity', 'бронза'), '')}")
             lines.append("")
 
     if bench:
         lines.append(f"🔄 <b>Запасные ({len(bench)} игроков):</b>")
         for p in bench:
-            lines.append(f"#{p['number']} {p['name']} {p['surname']} ({p['position']}) "
+            lines.append(f"#{p['number']} {esc(p['name'])} {esc(p['surname'])} ({p['position']}) "
                          f"{game.RARITY_EMOJI.get(p.get('rarity', 'бронза'), '')}")
     return "\n".join(lines)
 
@@ -108,8 +118,9 @@ def player_card_text(p: dict) -> str:
     role = duel_math.pick_role(p)
     return (
         f"🏒 <b>КАРТОЧКА ИГРОКА</b>\n\n"
-        f"#{p['number']} <b>{p['name']} {p['surname']}</b>\n"
-        f"📍 {p['position'].capitalize()} · {duel_math.RARITY_LABEL.get(p.get('rarity', 'бронза'), '')}\n"
+        f"#{p['number']} <b>{esc(p['name'])} {esc(p['surname'])}</b>\n"
+        f"📍 {p['position'].capitalize()} · "
+        f"{duel_math.RARITY_LABEL.get(p.get('rarity', 'бронза'), '')}\n"
         f"🎭 Роль: {role}\n\n"
         f"📊 <b>Характеристики:</b>\n"
         f"🎯 Бросок: {s['бросок']}\n"
@@ -123,9 +134,9 @@ def player_card_text(p: dict) -> str:
 
 async def main_menu_text(user: dict) -> str:
     return (
-        f"🏒 <b>Добро пожаловать, {user.get('name') or 'игрок'}!</b>\n\n"
-        f"Ваша команда: <b>{user.get('team_name') or '—'}</b>\n"
-        f"Лига: <b>{user.get('league') or 'не выбрана'}</b>\n\n"
+        f"🏒 <b>Добро пожаловать, {esc(user.get('name') or 'игрок')}!</b>\n\n"
+        f"Ваша команда: <b>{esc(user.get('team_name') or '—')}</b>\n"
+        f"Лига: <b>{esc(user.get('league') or 'не выбрана')}</b>\n\n"
         f"Выберите действие из меню ниже:"
     )
 
@@ -146,7 +157,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @dp.message(Onboarding.team_name, F.text)
 async def onboarding_team(message: types.Message, state: FSMContext):
-    name = message.text.strip()[:32]
+    name = message.text.strip()[:32]          # храним как есть, экранируем при выводе
     await state.clear()
     user = await storage.update_user(
         message.from_user.id,
@@ -157,7 +168,7 @@ async def onboarding_team(message: types.Message, state: FSMContext):
         created_at=datetime.now().isoformat(timespec="seconds"),
     )
     await message.answer(
-        f"✅ Команда <b>{name}</b> создана!\n\n" + await main_menu_text(user),
+        f"✅ Команда <b>{esc(name)}</b> создана!\n\n" + await main_menu_text(user),
         reply_markup=kb_main(),
     )
 
@@ -184,8 +195,9 @@ async def cb_main(call: CallbackQuery, state: FSMContext):
 async def cb_help(call: CallbackQuery):
     text = (
         "📋 <b>ПОМОЩЬ</b>\n\n"
-        "🏒 <b>Сыграть матч</b> — матч идёт сам: 3 периода по 20 минут,\n"
-        "   перерывы по 15 минут, эпизоды приходят автоматически\n"
+        "🏒 <b>Сыграть матч</b> — матч идёт сам: 3 периода, эпизод каждые "
+        f"{int(EPISODE_DELAY_SECONDS)} сек\n"
+        f"   перерывы по {int(BREAK_SECONDS // 60)} мин, эпизоды приходят автоматически\n"
         "📋 <b>Состав команды</b> — просмотр составов команд\n"
         "🏆 <b>Лиги</b> — выбор лиги по составу команды\n"
         "🔄 <b>Коллекция</b> — игроки и общая статистика\n"
@@ -244,7 +256,7 @@ async def cb_leagues(call: CallbackQuery):
 
     await call.message.edit_text(
         "🏆 <b>ВЫБЕРИТЕ ЛИГУ</b>\n\n"
-        f"Состав команды: {', '.join(countries)}\n"
+        f"Состав команды: {esc(', '.join(countries))}\n"
         f"Доступно лиг: {len(allowed)}\n\n"
         "Нажмите на лигу, чтобы присоединиться:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -322,7 +334,8 @@ async def cb_coll_stats(call: CallbackQuery):
         main += m
         bench += b
         for p in t["players"]:
-            rarity_count[p.get("rarity", "бронза")] = rarity_count.get(p.get("rarity", "бронза"), 0) + 1
+            r = p.get("rarity", "бронза")
+            rarity_count[r] = rarity_count.get(r, 0) + 1
 
     text = (
         "📊 <b>ОБЩАЯ СТАТИСТИКА</b>\n\n"
@@ -343,14 +356,14 @@ async def cb_profile(call: CallbackQuery):
     user = await storage.get_user(call.from_user.id)
     text = (
         "👤 <b>ПРОФИЛЬ</b>\n\n"
-        f"📌 Имя: <b>{user.get('name') or '—'}</b>\n"
-        f"🏒 Команда: <b>{user.get('team_name') or '—'}</b>\n"
-        f"🏆 Лига: <b>{user.get('league') or 'не выбрана'}</b>\n\n"
+        f"📌 Имя: <b>{esc(user.get('name') or '—')}</b>\n"
+        f"🏒 Команда: <b>{esc(user.get('team_name') or '—')}</b>\n"
+        f"🏆 Лига: <b>{esc(user.get('league') or 'не выбрана')}</b>\n\n"
         "📊 <b>Статистика:</b>\n"
         f"🏒 Матчей: {user.get('matches', 0)}\n"
         f"🏆 Побед: {user.get('wins', 0)}\n"
         f"⚔️ Дуэлей: {user.get('duel_wins', 0) + user.get('duel_losses', 0)} "
-        f"(побед {user.get('duel_wins', 0)}) \n"
+        f"(побед {user.get('duel_wins', 0)})\n"
         f"⭐ Рейтинг: {user.get('rating', 1000)}"
     )
     await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -372,7 +385,7 @@ async def profile_rename_done(message: types.Message, state: FSMContext):
     await state.clear()
     user = await storage.update_user(message.from_user.id, name=message.text.strip()[:32])
     await message.answer(
-        f"✅ Имя изменено на <b>{user['name']}</b>!\n\n" + await main_menu_text(user),
+        f"✅ Имя изменено на <b>{esc(user['name'])}</b>!\n\n" + await main_menu_text(user),
         reply_markup=kb_main())
 
 
@@ -385,7 +398,7 @@ async def cb_rating(call: CallbackQuery):
     medals = ["🥇", "🥈", "🥉"]
     lines = ["⭐ <b>РЕЙТИНГ КОМАНД</b>", ""]
     for i, (name, rating) in enumerate(rows):
-        lines.append(f"{medals[i] if i < len(medals) else '•'} {name} — {rating}")
+        lines.append(f"{medals[i] if i < len(medals) else '•'} {esc(name)} — {rating}")
 
     users = await storage.all_users()
     player_rows = sorted(
@@ -395,7 +408,7 @@ async def cb_rating(call: CallbackQuery):
         lines.append("")
         lines.append("👥 <b>Команды игроков:</b>")
         for i, (name, rating) in enumerate(player_rows[:10]):
-            lines.append(f"{i + 1}. {name} — {rating}")
+            lines.append(f"{i + 1}. {esc(name)} — {rating}")
 
     await call.message.edit_text("\n".join(lines), reply_markup=kb_back())
     await call.answer()
@@ -420,10 +433,11 @@ async def cb_play(call: CallbackQuery):
 
     await call.message.edit_text(
         "🏒 <b>МАТЧ</b>\n\n"
-        f"Ваша команда: <b>{user['team_name']}</b>\n"
-        f"Состав: {my_comp['emoji']} {my_comp['name']} (рейтинг {game.team_rating(my_comp)})\n"
-        f"Соперник: {opponent['emoji']} {opponent['name']} (рейтинг {game.team_rating(opponent)})\n\n"
-        f"⏱ Матч идёт в реальном времени: 3 периода по {int(PERIOD_SECONDS // 60)} мин,\n"
+        f"Ваша команда: <b>{esc(user['team_name'])}</b>\n"
+        f"Состав: {my_comp['emoji']} {esc(my_comp['name'])} (рейтинг {game.team_rating(my_comp)})\n"
+        f"Соперник: {opponent['emoji']} {esc(opponent['name'])} "
+        f"(рейтинг {game.team_rating(opponent)})\n\n"
+        f"⏱ Матч идёт автоматически: 3 периода, эпизод каждые {int(EPISODE_DELAY_SECONDS)} сек,\n"
         f"перерывы по {int(BREAK_SECONDS // 60)} мин.\n"
         "Эпизоды будут приходить автоматически.\n\n"
         "Нажмите кнопку, чтобы начать:",
@@ -445,7 +459,7 @@ async def cb_match_start(call: CallbackQuery):
     my_team_id = user.get("team_id") or "red"
     my_comp = dict(game.get_team(my_team_id))
     opp_comp = dict(game.get_team(call.data.split(":", 2)[2]))
-    my_comp["name"] = user["team_name"]  # имя команды пользователя
+    my_comp["name"] = esc(user.get("team_name") or "Моя команда")
 
     await call.message.edit_text("⏳ Матч начинается...", reply_markup=None)
     await call.answer()
@@ -457,35 +471,34 @@ async def cb_match_start(call: CallbackQuery):
 async def run_match(chat_id: int, uid: int, my_team: dict, opp_team: dict, user: dict):
     """Проигрывает матч в реальном времени, без кнопок."""
     engine = MatchEngine(my_team, opp_team)
-    interval = PERIOD_SECONDS / len(VIRTUAL_MINUTES)
+    interval = EPISODE_DELAY_SECONDS
     try:
         for ev in engine.run():
             etype = ev["type"]
 
             if etype == "episode":
                 header = f"🏒 <b>Эпизод {ev['index']}/{ev['total']} · {ev['minute']}'</b>\n\n"
-                await bot.send_message(chat_id, header + ev["text"], parse_mode="HTML")
+                await bot.send_message(chat_id, header + ev["text"])
                 await asyncio.sleep(interval)
 
             elif etype == "break":
                 mins = int(round(BREAK_SECONDS / 60))
                 await bot.send_message(
                     chat_id,
-                    ev["text"].replace("15", str(mins)),
-                    parse_mode="HTML")
+                    f"⏸️ <b>ПЕРЕРЫВ {mins} МИНУТ</b>\n\nМатч продолжится автоматически.")
                 await asyncio.sleep(BREAK_SECONDS)
 
             else:
-                await bot.send_message(chat_id, ev["text"], parse_mode="HTML")
+                await bot.send_message(chat_id, ev["text"])
                 await asyncio.sleep(3)
 
         # --- итоги и статистика ---
-        await bot.send_message(chat_id, engine.summary(), parse_mode="HTML")
+        await bot.send_message(chat_id, engine.summary())
 
         won = engine.winner == my_team["name"]
         # Elo-рейтинг
         ra = user.get("rating", 1000)
-        rb = round(game.team_rating(opp_team) * 10)  # рейтинг соперника в масштабе Elo
+        rb = round(game.team_rating(opp_team) * 10)
         expected = 1 / (1 + 10 ** ((rb - ra) / 400))
         delta = round(32 * ((1 if won else 0) - expected))
         await storage.update_user(
@@ -497,14 +510,14 @@ async def run_match(chat_id: int, uid: int, my_team: dict, opp_team: dict, user:
         await bot.send_message(
             chat_id,
             (f"📊 Статистика обновлена!\n"
-             f"🏆 {'Победа!' if won else 'Поражение'} · рейтинг {'+' if delta >= 0 else ''}{delta} → {ra + delta}\n\n"
-             "Нажмите /menu, чтобы вернуться в главное меню."),
-            parse_mode="HTML")
+             f"🏆 {'Победа!' if won else 'Поражение'} · "
+             f"рейтинг {'+' if delta >= 0 else ''}{delta} → {ra + delta}\n\n"
+             "Нажмите /menu, чтобы вернуться в главное меню."))
     except asyncio.CancelledError:
-        await bot.send_message(chat_id, "⏹ Матч прерван.", parse_mode="HTML")
+        await bot.send_message(chat_id, "⏹ Матч прерван.")
     except Exception as e:  # noqa
         log.exception("Ошибка в матче: %s", e)
-        await bot.send_message(chat_id, f"❌ Ошибка во время матча: {e}")
+        await bot.send_message(chat_id, esc(f"❌ Ошибка во время матча: {e}"))
     finally:
         active_matches.pop(uid, None)
 
@@ -517,7 +530,8 @@ async def cb_duel_menu(call: CallbackQuery):
         "⚔️ <b>ДУЭЛИ</b>\n\n"
         "Дуэль — это поединок 1 на 1 между игроками одной позиции.\n"
         "Шанс победы зависит от редкости игрока и его характеристик.\n\n"
-        f"📊 Ваши дуэли: побед {user.get('duel_wins', 0)}, поражений {user.get('duel_losses', 0)}\n\n"
+        f"📊 Ваши дуэли: побед {user.get('duel_wins', 0)}, "
+        f"поражений {user.get('duel_losses', 0)}\n\n"
         "Выберите позицию для дуэли:"
     )
     rows = [
@@ -533,7 +547,6 @@ async def cb_duel_menu(call: CallbackQuery):
 
 @dp.callback_query(F.data == "duel:rand")
 async def cb_duel_rand(call: CallbackQuery):
-    import random
     pos = random.choice(["вратарь", "защитник", "нападающий"])
     await show_my_players(call, pos)
 
@@ -550,12 +563,12 @@ async def show_my_players(call: CallbackQuery, position: str):
                      key=duel_math.player_rating, reverse=True)[:10]
     rows = [[InlineKeyboardButton(
         text=f"#{p['number']} {p['name']} {p['surname']} · {duel_math.player_rating(p)} "
-             f"{game.RARITY_EMOJI.get(p.get('rarity','бронза'),'')}",
+             f"{game.RARITY_EMOJI.get(p.get('rarity', 'бронза'), '')}",
         callback_data=f"duel:me:{p['id']}")] for p in players]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="act:duel")])
     await call.message.edit_text(
         f"⚔️ <b>ВЫБЕРИТЕ СВОЕГО ИГРОКА</b>\n\nПозиция: {position}\n"
-        f"Состав: {comp['emoji']} {comp['name']}",
+        f"Состав: {comp['emoji']} {esc(comp['name'])}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
@@ -574,15 +587,15 @@ async def cb_duel_me(call: CallbackQuery):
                   key=duel_math.player_rating, reverse=True)[:10]
     rows = [[InlineKeyboardButton(
         text=f"#{p['number']} {p['name']} {p['surname']} · {duel_math.player_rating(p)} "
-             f"{game.RARITY_EMOJI.get(p.get('rarity','бронза'),'')}",
+             f"{game.RARITY_EMOJI.get(p.get('rarity', 'бронза'), '')}",
         callback_data=f"duel:go:{my_id}:{p['id']}")] for p in pool]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"duel:pos:{me['position']}")])
     await call.message.edit_text(
         f"⚔️ <b>ВЫБЕРИТЕ СОПЕРНИКА</b>\n\n"
-        f"Ваш игрок: #{me['number']} {me['name']} {me['surname']} "
-        f"({duel_math.RARITY_LABEL.get(me.get('rarity','бронза'))})\n"
+        f"Ваш игрок: #{me['number']} {esc(me['name'])} {esc(me['surname'])} "
+        f"({duel_math.RARITY_LABEL.get(me.get('rarity', 'бронза'), '')})\n"
         f"Позиция: {me['position']}\n"
-        f"Команда соперника: {opp['emoji']} {opp['name']}",
+        f"Команда соперника: {opp['emoji']} {esc(opp['name'])}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
@@ -602,19 +615,23 @@ async def cb_duel_go(call: CallbackQuery):
 
     text = (
         "⚔️ <b>ДУЭЛЬ</b>\n\n"
-        f"🔵 <b>{me['name']} {me['surname']}</b>\n"
-        f"   {duel_math.RARITY_LABEL.get(me.get('rarity','бронза'))} · рейтинг {duel_math.player_rating(me)}\n\n"
-        f"🔴 <b>{opp['name']} {opp['surname']}</b>\n"
-        f"   {duel_math.RARITY_LABEL.get(opp.get('rarity','бронза'))} · рейтинг {duel_math.player_rating(opp)}\n\n"
+        f"🔵 <b>{esc(me['name'])} {esc(me['surname'])}</b>\n"
+        f"   {duel_math.RARITY_LABEL.get(me.get('rarity', 'бронза'), '')} · "
+        f"рейтинг {duel_math.player_rating(me)}\n\n"
+        f"🔴 <b>{esc(opp['name'])} {esc(opp['surname'])}</b>\n"
+        f"   {duel_math.RARITY_LABEL.get(opp.get('rarity', 'бронза'), '')} · "
+        f"рейтинг {duel_math.player_rating(opp)}\n\n"
         f"🎲 Шанс победы: <b>{pct}%</b>\n"
         f"{progress_bar(pct)}\n\n"
     )
     if winner is me:
-        text += f"🏆 <b>ПОБЕДА!</b> {me['name']} {me['surname']} обыгрывает {opp['name']} {opp['surname']}!"
+        text += (f"🏆 <b>ПОБЕДА!</b> {esc(me['name'])} {esc(me['surname'])} "
+                 f"обыгрывает {esc(opp['name'])} {esc(opp['surname'])}!")
         user = await storage.get_user(call.from_user.id)
         await storage.update_user(call.from_user.id, duel_wins=user.get("duel_wins", 0) + 1)
     else:
-        text += f"💥 <b>ПОРАЖЕНИЕ!</b> {opp['name']} {opp['surname']} оказался сильнее."
+        text += (f"💥 <b>ПОРАЖЕНИЕ!</b> {esc(opp['name'])} {esc(opp['surname'])} "
+                 f"оказался сильнее.")
         user = await storage.get_user(call.from_user.id)
         await storage.update_user(call.from_user.id, duel_losses=user.get("duel_losses", 0) + 1)
 
@@ -631,7 +648,8 @@ async def cmd_team(message: types.Message):
     teams = game.get_teams()
     text = "📋 <b>СОСТАВЫ КОМАНД</b>\n\n"
     for t in teams:
-        text += f"{t['emoji']} <b>{t['name']}</b> — {len(game.main_squad(t))} основа / {len(game.bench(t))} запас\n"
+        text += (f"{t['emoji']} <b>{esc(t['name'])}</b> — "
+                 f"{len(game.main_squad(t))} основа / {len(game.bench(t))} запас\n")
     text += "\nПодробнее — в меню «Состав команды»."
     await message.answer(text, reply_markup=kb_main())
 
@@ -653,7 +671,7 @@ async def cmd_player(message: types.Message):
     if not player:
         await message.answer("Игрок не найден!")
         return
-    await message.answer(player_card_text(player), parse_mode="HTML")
+    await message.answer(player_card_text(player))
 
 
 @dp.message(Command("match"))
@@ -683,8 +701,7 @@ async def cmd_help(message: types.Message):
         "/team — составы команд\n"
         "/player [ID] — карточка игрока\n"
         "/duel — дуэли\n"
-        "/help — помощь",
-        parse_mode="HTML")
+        "/help — помощь")
 
 
 # ============================================================ запуск

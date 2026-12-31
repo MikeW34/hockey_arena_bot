@@ -27,3 +27,5 @@ OVERTIME_SECONDS = float(os.getenv("OVERTIME_SECONDS", "300"))
 
 # «Виртуальные» минуты периода, между которыми распределяются эпизоды
 VIRTUAL_MINUTES = [1, 3, 5, 8, 11, 14, 17, 19]
+# Пауза между эпизодами матча (секунды)
+EPISODE_DELAY_SECONDS = float(os.getenv("EPISODE_DELAY_SECONDS", "20"))
