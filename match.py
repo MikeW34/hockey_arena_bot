@@ -1,4 +1,4 @@
-"""Движок матча: периоды по 20 минут, овертайм 3 на 3, буллиты, удаления, смены звеньев."""
+"""Движок матча: 3 периода по 20 минут, цепи атак по минутам, овертайм, буллиты."""
 
 import random
 
@@ -11,7 +11,7 @@ EPISODES_TOTAL = MINUTES_TOTAL // EPISODE_LENGTH
 OVERTIME_MINUTES = 5
 SHOOTOUT_ROUNDS = 4
 PENALTY_MINUTES = 2
-CHANGE_CHANCE = 0.10
+CHANGE_CHANCE = 0.08
 
 FLANGS = ["правый фланг", "левый фланг", "центр"]
 
@@ -35,7 +35,7 @@ def _team_power(team: dict) -> float:
 
 
 class MatchEngine:
-    """Генерирует матч по минутам: у каждой минуты есть события и игроки."""
+    """Генерирует матч по минутам цепочками атак."""
 
     def __init__(self, home: dict, away: dict):
         self.home = home
@@ -51,12 +51,8 @@ class MatchEngine:
         self._line = {name: 0 for name in self.teams}
         self._pair = {name: 0 for name in self.teams}
 
-        self.zone = "neutral"          # neutral | slot
-        self.puck_team = home["name"]
-        self.puck_player = None
-        self.pending_goal = None       # {"team", "scorer", "assist"}
-        self.penalty = None            # {"team", "player", "minutes"}
-
+        self.penalty = None
+        self.chain = {"stage": "start"}
         self._events: list[dict] = []
         self._build()
 
@@ -84,7 +80,7 @@ class MatchEngine:
         start = (self._line[team_name] * 3) % max(len(fw), 1)
         line = [fw[(start + i) % len(fw)] for i in range(min(3, len(fw)))]
         if self.penalty and self.penalty["team"] == team_name and len(line) > 2:
-            line = line[:2]                       # играет в меньшинстве
+            line = line[:2]
         return line
 
     def _defense_on_ice(self, team_name: str) -> list[dict]:
@@ -99,39 +95,49 @@ class MatchEngine:
         return self._roster[team_name]["goalie"]
 
     def _random_forward(self, team_name: str) -> dict:
-        return random.choice(self._forwards_on_ice(team_name) or self._roster[team_name]["all"])
+        pool = self._forwards_on_ice(team_name) or self._roster[team_name]["all"]
+        return random.choice(pool)
 
     def _random_defender(self, team_name: str) -> dict:
-        return random.choice(self._defense_on_ice(team_name) or self._roster[team_name]["all"])
+        pool = self._defense_on_ice(team_name) or self._roster[team_name]["all"]
+        return random.choice(pool)
+
+    def _other_forward(self, team_name: str, avoid: dict) -> dict:
+        pool = [p for p in self._forwards_on_ice(team_name) if p is not avoid]
+        if not pool:
+            pool = [p for p in self._roster[team_name]["all"] if p is not avoid] or self._roster[team_name]["all"]
+        return random.choice(pool)
 
     # ------------------------------------------------------------------ атака
-    def _attacking_team(self) -> tuple[str, str]:
+    def _attacking_team(self, prefer: str | None = None) -> tuple[str, str]:
+        home_name, away_name = self.home["name"], self.away["name"]
+        if prefer in (home_name, away_name):
+            return (prefer, away_name) if prefer == home_name else (prefer, home_name)
         ph = _team_power(self.home)
         pa = _team_power(self.away)
         p_home = ph / (ph + pa) if (ph + pa) else 0.5
         if self.penalty:
-            if self.penalty["team"] == self.home["name"]:
+            if self.penalty["team"] == home_name:
                 p_home *= 0.6
             else:
                 p_home = min(1.0, p_home * 1.4)
         if random.random() < p_home:
-            return self.home["name"], self.away["name"]
-        return self.away["name"], self.home["name"]
+            return home_name, away_name
+        return away_name, home_name
 
     def _score_line(self) -> str:
         h, a = self.home["name"], self.away["name"]
         return f"{self.score[h]} : {self.score[a]}"
 
-    def _goal_text(self, team_name: str, scorer: dict, assist: dict | None = None) -> str:
+    def _goal_text(self, team_name: str, scorer: dict, goalie: dict | None = None) -> str:
         self.score[team_name] += 1
         self.shots[team_name] += 1
-        extra = f" (передача — {_full_name(assist)})" if assist else ""
-        return (f"🎯 <b>ГОЛ!</b> {_full_name(scorer)} забивает{extra}! "
+        extra = f" Вратарь {_full_name(goalie)} был бессилен." if goalie else ""
+        return (f"🎯 <b>ГОЛ!</b> {_full_name(scorer)} забивает!{extra} "
                 f"Счёт {self.home['name']} {self._score_line()} {self.away['name']}")
 
-    # ------------------------------------------------------------------ минута
+    # ------------------------------------------------------------------ штраф
     def _penalty_step(self) -> str | None:
-        """Отсчёт штрафа. Возвращает текст, когда штраф отбыт."""
         if not self.penalty:
             return None
         self.penalty["minutes"] -= 1
@@ -142,143 +148,73 @@ class MatchEngine:
                     f"{p['team']} снова в полном составе.")
         return None
 
-    def _minute_text(self, minute: int, three_on_three: bool = False) -> str:
-        if self.pending_goal:
-            g = self.pending_goal
-            self.pending_goal = None
-            text = self._goal_text(g["team"], g["scorer"], g["assist"])
-            self.zone = "neutral"
-            self.puck_team = g["team"]
-            return text
+    # ------------------------------------------------------------------ минута
+    def _new_attack(self, prefer: str | None = None) -> str:
+        team, opp = self._attacking_team(prefer)
+        flank = random.choice(FLANGS)
+        puck = self._random_forward(team)
+        self.chain = {"stage": "pass", "team": team, "opp": opp,
+                      "puck": puck, "flank": flank}
+        return f"⚡ {team} начинает атаку через {flank}; шайба у {_full_name(puck)}."
 
+    def _turnover(self, opp: str, victim: dict) -> str:
+        d = self._random_defender(opp)
+        self.chain = {"stage": "start", "prefer": opp}
+        return f"🧤 {_full_name(d)} отобрал шайбу у {_full_name(victim)}."
+
+    def _step(self, three_on_three: bool = False) -> str:
         ended = self._penalty_step()
         if ended:
             return ended
 
-        team, opp = self._attacking_team()
-        self.puck_team = team
-        goal_line = 0.13 if three_on_three else 0.075
+        stage = self.chain.get("stage", "start")
 
-        if self.zone == "slot":
-            return self._slot_action(minute, team, opp, goal_line)
-        return self._neutral_action(minute, team, opp)
+        if stage == "start":
+            if not self.penalty and random.random() < 0.05:
+                team, opp = self._attacking_team(self.chain.get("prefer"))
+                violator = (self._random_forward(team) if random.random() < 0.6
+                            else self._random_defender(team))
+                self.penalty = {"team": team, "player": _full_name(violator),
+                                "minutes": PENALTY_MINUTES + 1}
+                self.chain = {"stage": "start", "prefer": opp}
+                return (f"⚠️ <b>УДАЛЕНИЕ!</b> {_full_name(violator)} ({team}) — "
+                        f"{PENALTY_MINUTES} минуты штрафа, игрок уходит на скамейку.\n"
+                        f"{team} играет в меньшинстве!")
+            return self._new_attack(self.chain.get("prefer"))
 
-    def _slot_action(self, minute: int, team: str, opp: str, goal_line: float) -> str:
-        attacker = self.puck_player or self._random_forward(team)
-        if attacker not in (self._roster[team]["forwards"] + self._roster[team]["defense"]):
-            attacker = self._random_forward(team)
-        goalie = self._goalie(opp)
-        roll = random.random()
+        team, opp = self.chain["team"], self.chain["opp"]
+        puck = self.chain["puck"]
 
-        # прострел
-        if roll < 0.45:
-            mate = self._random_forward(team)
-            if mate is attacker:
-                pool = [p for p in self._forwards_on_ice(team) if p is not attacker]
-                mate = random.choice(pool) if pool else self._random_forward(team)
-            if random.random() < 0.55:
-                self.pending_goal = {"team": team, "scorer": mate, "assist": attacker}
-                self.zone = "slot"
-                self.puck_player = mate
-                return (f"🏒 {_full_name(attacker)} простреливает на "
-                        f"{_full_name(mate)} — шайба проходит!")
-            defender = self._random_defender(opp)
-            self.zone = "neutral"
-            self.puck_team = opp
-            self.puck_player = defender
-            return f"🧤 {_full_name(defender)} перехватил прострел {_full_name(attacker)}."
+        if stage == "pass":
+            mate = self._other_forward(team, puck)
+            if random.random() < 0.10:
+                return self._turnover(opp, puck)
+            self.chain.update({"stage": "duel", "puck": mate})
+            return (f"⚽ {_full_name(puck)} переводит шайбу на фланг "
+                    f"{_full_name(mate)}, тот принимает и идёт в обводку.")
 
-        # бросок
-        if roll < 0.78:
-            self.shots[team] += 1
-            if random.random() < goal_line + 0.05:
-                text = self._goal_text(team, attacker)
-                self.zone = "neutral"
-                return text
-            self.zone = "neutral"
-            return (f"🎯 {_full_name(attacker)} бьёт в касание — вратарь "
-                    f"{_full_name(goalie)} спасает ворота {opp}!")
+        if stage == "duel":
+            d = self._random_defender(opp)
+            if random.random() < 0.62:
+                self.chain["stage"] = "goalie"
+                return (f"💥 {_full_name(puck)} обыгрывает {_full_name(d)} и выходит "
+                        f"один на один с вратарём!")
+            return self._turnover(opp, puck)
 
-        # пас партнёру или перехват
-        mate = self._random_forward(team)
-        if mate is attacker:
-            mate = random.choice([p for p in self._forwards_on_ice(team)
-                                  if p is not attacker] or [self._random_forward(team)])
-        if random.random() < 0.5:
-            self.zone = "slot"
-            self.puck_player = mate
-            return f"🔄 {_full_name(attacker)} отдаёт пас на {_full_name(mate)} в штрафную."
-        defender = self._random_defender(opp)
-        self.zone = "neutral"
-        self.puck_team = opp
-        self.puck_player = defender
-        return f"🧤 {_full_name(defender)} перехватил передачу {_full_name(attacker)}."
+        if stage == "goalie":
+            g = self._goalie(opp)
+            self.chain["stage"] = "shot"
+            return f"🧤 Вратарь {_full_name(g)} выбегает навстречу {_full_name(puck)}!"
 
-    def _neutral_action(self, minute: int, team: str, opp: str) -> str:
-        attacker = self._random_forward(team)
-        mate = self._random_forward(team)
-        if mate is attacker:
-            pool = [p for p in self._forwards_on_ice(team) if p is not attacker]
-            mate = random.choice(pool) if pool else self._random_forward(team)
-        defender = self._random_defender(opp)
-        goalie = self._goalie(opp)
-        flank = random.choice(FLANGS)
-        roll = random.random()
-
-        # удаление
-        if roll < 0.07 and not self.penalty:
-            violator = self._random_forward(team) if random.random() < 0.6 else self._random_defender(team)
-            self.penalty = {"team": team, "player": _full_name(violator),
-                            "minutes": PENALTY_MINUTES + 1}
-            self.zone = "neutral"
-            self.puck_team = opp
-            return (f"⚠️ <b>УДАЛЕНИЕ!</b> {_full_name(violator)} ({team}) — "
-                    f"{PENALTY_MINUTES} минуты штрафа, игрок уходит на скамейку.\n"
-                    f"{team} играет в меньшинстве!")
-
-        # начало атаки
-        if roll < 0.35:
-            if random.random() < 0.5:
-                self.zone = "slot"
-                self.puck_player = mate
-                return (f"⚡ {team} начинает атаку через {flank}; "
-                        f"{_full_name(attacker)} ищет передачу на {_full_name(mate)}.")
-            self.zone = "slot"
-            self.puck_player = attacker
-            return (f"⚡ {_full_name(attacker)} идёт в обводку через {flank} "
-                    f"и входит в штрафную {opp}!")
-
-        # перехват
-        if roll < 0.50:
-            self.zone = "neutral"
-            self.puck_team = opp
-            self.puck_player = defender
-            return f"🧤 {_full_name(defender)} перехватил передачу {_full_name(attacker)}."
-
-        # борьба за шайбу
-        if roll < 0.63:
-            self.zone = "slot"
-            self.puck_player = attacker
-            return (f"⚪ {_full_name(attacker)} выиграл борьбу у {_full_name(defender)} "
-                    f"и получил шайбу в штрафной!")
-
-        # силовой приём
-        if roll < 0.74:
-            return f"💥 {_full_name(defender)} встречает {_full_name(attacker)} силовым приёмом."
-
-        # бросок с дистанции
-        if roll < 0.84:
-            self.shots[team] += 1
-            return (f"🎯 Дальний бросок {_full_name(attacker)} — вратарь "
-                    f"{_full_name(goalie)} спасает ворота {opp}!")
-
-        # вбрасывание
-        if roll < 0.94:
-            return f"⏱ {_full_name(attacker)} выигрывает вбрасывание у {_full_name(mate)}."
-
-        # вратарь накрывает шайбу
-        return (f"🧤 Вратарь {_full_name(goalie)} накрывает шайбу после броска "
-                f"{_full_name(attacker)}.")
+        # stage == "shot"
+        g = self._goalie(opp)
+        self.shots[team] += 1
+        self.chain = {"stage": "start", "prefer": opp}
+        chance = 0.55 if three_on_three else 0.40
+        if random.random() < chance:
+            return self._goal_text(team, puck, g)
+        return (f"🎯 {_full_name(puck)} наносит сильный удар — вратарь "
+                f"{_full_name(g)} спасает ворота {opp}!")
 
     # ------------------------------------------------------------------ сборка
     def _lineup_text(self) -> str:
@@ -326,6 +262,7 @@ class MatchEngine:
                 "type": "period",
                 "text": f"▶️ <b>Начался {period}-й период!</b>",
             })
+            self.chain = {"stage": "start"}
             for _ in range(MINUTES_PER_PERIOD):
                 minute += 1
                 if (minute - 1) % EPISODE_LENGTH == 0:
@@ -335,7 +272,7 @@ class MatchEngine:
                         "total": EPISODES_TOTAL,
                         "minute": minute,
                     })
-                if random.random() < CHANGE_CHANCE and not self.pending_goal:
+                if random.random() < CHANGE_CHANCE:
                     change = self._change_text()
                     if change:
                         self._events.append({"type": "change", "text": change})
@@ -343,7 +280,7 @@ class MatchEngine:
                     "type": "minute",
                     "minute": minute,
                     "period": period,
-                    "text": f"<b>{minute}'</b> {self._minute_text(minute)}",
+                    "text": f"<b>{minute}'</b> {self._step()}",
                 })
 
             if period < PERIODS:
@@ -356,18 +293,18 @@ class MatchEngine:
                 "type": "period",
                 "text": "🔥 <b>ОВЕРТАЙМ!</b>\n\n5 минут, 3 на 3 — до первого гола.",
             })
+            self.chain = {"stage": "start"}
             for _ in range(OVERTIME_MINUTES):
                 minute += 1
                 self._events.append({
                     "type": "minute",
                     "minute": minute,
                     "period": PERIODS + 1,
-                    "text": f"<b>{minute}'</b> {self._minute_text(minute, three_on_three=True)}",
+                    "text": f"<b>{minute}'</b> {self._step(three_on_three=True)}",
                 })
                 if self.score[self.home["name"]] != self.score[self.away["name"]]:
                     break
 
-        # --- буллиты
         if self.score[self.home["name"]] == self.score[self.away["name"]]:
             self._shootout()
 
@@ -380,8 +317,7 @@ class MatchEngine:
         goals = {home_name: 0, away_name: 0}
         self._events.append({
             "type": "period",
-            "text": (f"🥊 <b>БУЛЛИТЫ!</b>\n\n"
-                     f"По {SHOOTOUT_ROUNDS} броска каждой команде."),
+            "text": f"🥊 <b>БУЛЛИТЫ!</b>\n\nПо {SHOOTOUT_ROUNDS} броска каждой команде.",
         })
 
         round_no = 0
