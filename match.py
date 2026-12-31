@@ -1,363 +1,241 @@
-"""Движок матча: генерирует ленту событий по эпизодам.
-
-Матч разбит на 3 периода. В каждом периоде — 8 эпизодов, распределённых
-по виртуальным минутам (1, 3, 5, 8, 11, 14, 17, 19). Реальное время
-периода и перерывов задаётся в config.py.
-
-Движок ничего не знает о Telegram: он просто отдаёт события через генератор
-`run()`, а bot.py их отправляет и выдерживает паузы.
-"""
+"""Движок матча: 3 периода по 20 минут, овертайм 3 на 3, буллиты."""
 
 import random
-from typing import Dict, Iterator, List, Optional
 
-import duel_math
-from config import VIRTUAL_MINUTES
+PERIODS = 3
+MINUTES_PER_PERIOD = 20
+MINUTES_TOTAL = PERIODS * MINUTES_PER_PERIOD
+EPISODE_LENGTH = 5
+EPISODES_TOTAL = MINUTES_TOTAL // EPISODE_LENGTH
 
-PERIOD_COUNT = 3
+OVERTIME_MINUTES = 5
+SHOOTOUT_ROUNDS = 4
+
+FLANGS = ["правый фланг", "левый фланг", "центр"]
+
+
+def _full_name(p: dict) -> str:
+    return f"{p['name']} {p['surname']}"
+
+
+def _pick(team: dict, position: str | None = None) -> dict:
+    pool = [p for p in team["players"] if position is None or p["position"] == position]
+    if not pool:
+        pool = team["players"]
+    return random.choice(pool)
+
+
+def _player_rating(p: dict) -> float:
+    s = p.get("stats") or {}
+    keys = ("бросок", "пас", "скорость", "сила", "выносливость")
+    vals = [float(s.get(k, 50)) for k in keys]
+    return sum(vals) / len(vals)
+
+
+def _team_power(team: dict) -> float:
+    players = team.get("players") or []
+    if not players:
+        return 50.0
+    return sum(_player_rating(p) for p in players) / len(players)
 
 
 class MatchEngine:
-    def __init__(self, team_a: Dict, team_b: Dict, rng: Optional[random.Random] = None):
-        self.rng = rng or random.Random()
-        self.team_a = team_a
-        self.team_b = team_b
-        self.name_a = team_a.get("name", "Команда A")
-        self.name_b = team_b.get("name", "Команда B")
+    """Генерирует матч по минутам и хранит счёт."""
 
-        self.rating_a = duel_math.team_rating(team_a)
-        self.rating_b = duel_math.team_rating(team_b)
-        self.p_win_a = duel_math.match_win_probability(self.rating_a, self.rating_b)
+    def __init__(self, home: dict, away: dict):
+        self.home = home
+        self.away = away
+        self.score = {home["name"]: 0, away["name"]: 0}
+        self.shots = {home["name"]: 0, away["name"]: 0}
+        self.overtime = False
+        self.shootout = None          # {"home": голы, "away": голы, "winner": имя}
+        self.winner = None
+        self._events: list[dict] = []
+        self._build()
 
-        self.lineup_a = self._lineup(team_a)
-        self.lineup_b = self._lineup(team_b)
+    # ------------------------------------------------------------------ события
+    def _attacking_team(self) -> tuple[dict, dict]:
+        ph, pa = _team_power(self.home), _team_power(self.away)
+        p_home = ph / (ph + pa) if (ph + pa) else 0.5
+        if random.random() < p_home:
+            return self.home, self.away
+        return self.away, self.home
 
-        # Калибровка: подгоняем ожидаемые голы так, чтобы вероятность победы
-        # совпадала с match_win_probability (слабая команда сохраняет шанс ~1:10).
-        self.scale_a, self.scale_b = self._calibrate()
+    def _commentary(self, minute: int, team: dict, opp: dict,
+                    three_on_three: bool = False) -> str:
+        """Одна минута игры — одна строка комментария."""
+        roll = random.random()
+        attacker = _pick(team, "нападающий")
+        defender = _pick(team, "защитник")
+        opp_def = _pick(opp, "защитник")
+        opp_gk = _pick(opp, "вратарь")
+        gk = _pick(team, "вратарь")
+        flank = random.choice(FLANGS)
+        goal_line = 0.13 if three_on_three else 0.075
 
-        self.score_a = 0
-        self.score_b = 0
-        self.shootout_a = 0
-        self.shootout_b = 0
-        self.period = 0
-        self.minute = 0
-        self.in_overtime = False
-        self.in_shootout = False
-        self.finished = False
-        self.winner: Optional[str] = None
+        if roll < goal_line:
+            self.score[team["name"]] += 1
+            self.shots[team["name"]] += 1
+            return (f"🎯 <b>ГОЛ!</b> {_full_name(attacker)} забивает! "
+                    f"Счёт {self.home['name']} {self.score[self.home['name']]} : "
+                    f"{self.score[self.away['name']]} {self.away['name']}")
+        if roll < goal_line + 0.12:
+            self.shots[team["name"]] += 1
+            return (f"🥅 Бросок {_full_name(attacker)} — вратарь "
+                    f"{_full_name(opp_gk)} спасает!")
+        if roll < goal_line + 0.22:
+            return (f"✅ Прострел прошёл — {_full_name(attacker)} борется с "
+                    f"{_full_name(opp_def)}!")
+        if roll < goal_line + 0.32:
+            return "🚫 Пас перехвачен защитой на подступах к штрафной!"
+        if roll < goal_line + 0.42:
+            return (f"⚪ {_full_name(attacker)} выиграл борьбу у "
+                    f"{_full_name(opp_def)} и получил шайбу в штрафной!")
+        if roll < goal_line + 0.58:
+            return (f"⚡ {team['name']} начинает атаку через {flank}, "
+                    f"шайба у {_full_name(attacker)}.")
+        if roll < goal_line + 0.68:
+            return (f"💥 Силовой приём: {_full_name(defender)} против "
+                    f"{_full_name(attacker)}.")
+        if roll < goal_line + 0.76:
+            return (f"⚠️ Удаление: {_full_name(defender)} ({team['name']}) — "
+                    f"2 минуты штрафа.")
+        if roll < goal_line + 0.86:
+            return f"⏱ {_full_name(attacker)} выигрывает вбрасывание."
+        return (f"🧤 {_full_name(gk)} отбивает шайбу после броска "
+                f"{_full_name(attacker)}.")
 
-        self.goals: List[Dict] = []      # кто забил
-        self.penalties: List[Dict] = []
-
-    # ------------------------------------------------------------ состав
-    def _lineup(self, team: Dict) -> Dict:
-        players = team.get("players", [])
-        main = [p for p in players if p.get("is_main")] or players
-        gk = [p for p in main if p.get("position") == "вратарь"]
-        df = [p for p in main if "защитник" in p.get("position", "")]
-        fw = [p for p in main if "нападающий" in p.get("position", "")]
-        # если основа неполная — добираем из остальных
-        rest = [p for p in players if p not in main]
-        def fill(lst, pool, n):
-            while len(lst) < n and pool:
-                lst.append(pool.pop(0))
-            return lst
-        gk = fill(gk, rest[:], 1)
-        df = fill(df, rest[:], 2)
-        fw = fill(fw, rest[:], 3)
-        return {"gk": gk[0] if gk else None, "df": df, "fw": fw}
-
-    def _calibrate(self):
-        """Подбирает множители к шансу гола для каждой команды."""
-        def avg_chance(side):
-            line = self._line(side)
-            gk = self._line("b" if side == "a" else "a")["gk"]
-            gk = gk if gk else {"stats": {}}
-            fw = line["fw"] or line["df"] or [{"stats": {}}]
-            vals = [duel_math.goal_chance(f, gk) for f in fw]
-            return sum(vals) / len(vals) if vals else 0.1
-
-        def avg_duel(side):
-            # как часто форварды стороны обыгрывают защитников соперника
-            mine = self._line(side)["fw"] or [{"stats": {}}]
-            theirs = self._line("b" if side == "a" else "a")["df"] or [{"stats": {}}]
-            vals = [duel_math.beat_defender_chance(a, d) for a in mine for d in theirs]
-            return sum(vals) / len(vals) if vals else 0.5
-
-        ca, cb = avg_chance("a"), avg_chance("b")
-        da, db = avg_duel("a"), avg_duel("b")
-        p = self.p_win_a
-        w_a, w_b = max(p, 0.05), max(1 - p, 0.05)
-        r = duel_math.goal_ratio_for_prob(p)
-        # больше побед в дуэлях -> больше бросков, это тоже учитываем
-        x = r * (w_b * cb * db) / (w_a * ca * da)
-        s_a = x ** 0.5
-        s_b = 1 / s_a
-        return s_a, s_b
-
-    def _scaled_chance(self, side: str, attacker, goalie, defenders) -> float:
-        base = duel_math.goal_chance(attacker, goalie, defenders)
-        scale = self.scale_a if side == "a" else self.scale_b
-        return max(0.01, min(0.75, base * scale))
-
-    # ------------------------------------------------------------ утилиты
-    def _attack_weight(self, side: str) -> float:
-        return self.p_win_a if side == "a" else 1 - self.p_win_a
-
-    def _team_name(self, side: str) -> str:
-        return self.name_a if side == "a" else self.name_b
-
-    def _line(self, side: str) -> Dict:
-        return self.lineup_a if side == "a" else self.lineup_b
-
-    def _skater(self, side: str, position: Optional[str] = None) -> Dict:
-        ln = self._line(side)
-        pool = ln["fw"] if position in (None, "нападающий") else ln["df"]
-        if not pool:
-            pool = ln["fw"] + ln["df"]
-        return self.rng.choice(pool) if pool else {"name": "Игрок", "surname": "", "stats": {}}
-
-    def _defenders(self, side: str) -> List[Dict]:
-        return self._line(side)["df"]
-
-    def _goalie(self, side: str) -> Dict:
-        gk = self._line(side)["gk"]
-        return gk if gk else {"name": "Вратарь", "surname": "", "stats": {}}
-
-    @staticmethod
-    def _pname(p: Dict) -> str:
-        return f"{p.get('name', '')} {p.get('surname', '')}".strip()
-
-    def _score_str(self) -> str:
-        return f"{self.name_a} {self.score_a} - {self.score_b} {self.name_b}"
-
-    # ------------------------------------------------------------ события
-    def _event(self, text: str) -> Dict:
-        return {
-            "type": "event",
-            "period": self.period,
-            "minute": self.minute,
-            "text": text,
-            "score_a": self.score_a,
-            "score_b": self.score_b,
-        }
-
-    def _generate_episode(self, minute: int) -> List[str]:
-        """Возвращает строки одного эпизода (виртуальная минута)."""
-        lines: List[str] = []
-        side = "a" if self.rng.random() < self._attack_weight("a") else "b"
-        other = "b" if side == "a" else "a"
-        team = self._team_name(side)
-
-        attacker = self._skater(side)
-        defender = self._skater(other, "защитник")
-        goalie = self._goalie(other)
-
-        lines.append(f"{minute}' {team} начинает атаку; шайба у {self._pname(attacker)}")
-
-        # 1-2 дополнительных действия в эпизоде
-        for _ in range(self.rng.randint(2, 3)):
-            action = self.rng.choices(
-                ["pass", "duel", "shot", "hit", "penalty"],
-                weights=[24, 20, 38, 10, 8],
-            )[0]
-
-            if action == "pass":
-                partner = self._skater(side)
-                if partner is attacker:
-                    partner = self._skater(side)
-                lines.append(f"{minute}' {self._pname(attacker)} отдаёт пас на {self._pname(partner)}")
-                attacker = partner
-
-            elif action == "duel":
-                lines.append(f"{minute}' ⚔️ Дуэль между {self._pname(attacker)} и {self._pname(defender)}")
-                if self.rng.random() < duel_math.beat_defender_chance(attacker, defender):
-                    lines.append(f"{minute}' {self._pname(attacker)} обыгрывает защитника!")
-                else:
-                    lines.append(f"{minute}' {self._pname(defender)} отбирает шайбу")
-                    side, other = other, side
-                    attacker = self._skater(side)
-                    defender = self._skater(other, "защитник")
-                    goalie = self._goalie(other)
-                    lines.append(f"{minute}' {self._team_name(side)} начинает контратаку")
-
-            elif action == "hit":
-                hitter = self._skater(side, "защитник")
-                lines.append(f"{minute}' 💥 Силовой приём от {self._pname(hitter)}")
-
-            elif action == "penalty":
-                p = self._skater(side)
-                minutes = self.rng.choices([2, 4, 5, 10], weights=[70, 15, 12, 3])[0]
-                self.penalties.append({"player": p, "minutes": minutes, "side": side})
-                lines.append(f"{minute}' ⛔ {self._pname(p)} ({team}) — {minutes} минут штрафа")
-                break
-
-            elif action == "shot":
-                chance = self._scaled_chance(side, attacker, goalie, self._defenders(other))
-                if self.rng.random() < chance:
-                    self._add_goal(side, attacker)
-                    lines.append(
-                        f"{minute}' 🥅 ГОЛ! {self._pname(attacker)} забивает! ({team}) "
-                        f"Счёт: {self.score_a} - {self.score_b}"
-                    )
-                else:
-                    lines.append(
-                        f"{minute}' 🎯 Бросок {self._pname(attacker)} — {self._pname(goalie)} отбивает!"
-                    )
-        return lines
-
-    def _add_goal(self, side: str, player: Dict):
-        if side == "a":
-            self.score_a += 1
-        else:
-            self.score_b += 1
-        self.goals.append({"side": side, "player": player, "minute": self.minute,
-                           "period": self.period})
-
-    # ------------------------------------------------------------ генератор
-    def run(self) -> Iterator[Dict]:
-        # --- старт матча ---
-        yield {
-            "type": "match_start",
-            "period": 0,
-            "minute": 0,
+    def _build(self):
+        self._events.append({
+            "type": "start",
             "text": (f"🏒 <b>МАТЧ НАЧАЛСЯ!</b>\n\n"
-                     f"{self.name_a} 🆚 {self.name_b}\n"
-                     f"📊 Рейтинг: {self.rating_a} — {self.rating_b}\n"
-                     f"📍 Начальное вбрасывание на центральной точке"),
-            "score_a": 0, "score_b": 0,
-        }
+                     f"{self.home['emoji']} <b>{self.home['name']}</b>\n"
+                     f"{self.away['emoji']} <b>{self.away['name']}</b>\n\n"
+                     f"⏱ 3 периода по 20 минут · эпизод каждые {EPISODE_LENGTH} минут"),
+        })
 
-        for period in range(1, PERIOD_COUNT + 1):
-            self.period = period
-            yield {
-                "type": "period_start", "period": period, "minute": 0,
-                "text": f"🔴 <b>НАЧАЛО {period}-ГО ПЕРИОДА</b>\n\nВбрасывание в центре.",
-                "score_a": self.score_a, "score_b": self.score_b,
-            }
-
-            for i, minute in enumerate(VIRTUAL_MINUTES, start=1):
-                self.minute = minute
-                lines = self._generate_episode(minute)
-                yield {
-                    "type": "episode",
-                    "period": period,
+        minute = 0
+        for period in range(1, PERIODS + 1):
+            self._events.append({
+                "type": "period",
+                "text": f"▶️ <b>Начался {period}-й период!</b>",
+            })
+            for _ in range(MINUTES_PER_PERIOD):
+                minute += 1
+                if (minute - 1) % EPISODE_LENGTH == 0:
+                    self._events.append({
+                        "type": "episode",
+                        "index": (minute - 1) // EPISODE_LENGTH + 1,
+                        "total": EPISODES_TOTAL,
+                        "minute": minute,
+                    })
+                team, opp = self._attacking_team()
+                self._events.append({
+                    "type": "minute",
                     "minute": minute,
-                    "index": i,
-                    "total": len(VIRTUAL_MINUTES),
-                    "lines": lines,
-                    "text": "\n".join(lines),
-                    "score_a": self.score_a,
-                    "score_b": self.score_b,
-                }
+                    "period": period,
+                    "text": f"<b>{minute}'</b> {self._commentary(minute, team, opp)}",
+                })
 
-            yield {
-                "type": "period_end", "period": period, "minute": 20,
-                "text": (f"🔴🔴 <b>КОНЕЦ {period}-ГО ПЕРИОДА!</b>\n\n"
-                         f"📊 Общий счёт: {self._score_str()}"),
-                "score_a": self.score_a, "score_b": self.score_b,
-            }
+            if period < PERIODS:
+                self._events.append({"type": "break", "text": "⏸️ ПЕРЕРЫВ"})
 
-            if period < PERIOD_COUNT:
-                yield {
-                    "type": "break", "period": period, "minute": 20,
-                    "text": ("⏸️ <b>ПЕРЕРЫВ 15 МИНУТ</b>\n\n"
-                             "Матч продолжится автоматически."),
-                    "score_a": self.score_a, "score_b": self.score_b,
-                }
+        # --- овертайм: 5 минут, 3 на 3, до первого гола
+        if self.score[self.home["name"]] == self.score[self.away["name"]]:
+            self.overtime = True
+            self._events.append({
+                "type": "period",
+                "text": (f"🔥 <b>ОВЕРТАЙМ!</b>\n\n"
+                         f"5 минут, 3 на 3 — до первого гола."),
+            })
+            for _ in range(OVERTIME_MINUTES):
+                minute += 1
+                team, opp = self._attacking_team()
+                text = self._commentary(minute, team, opp, three_on_three=True)
+                self._events.append({
+                    "type": "minute",
+                    "minute": minute,
+                    "period": PERIODS + 1,
+                    "text": f"<b>{minute}'</b> {text}",
+                })
+                if self.score[self.home["name"]] != self.score[self.away["name"]]:
+                    break
 
-        # --- овертайм ---
-        if self.score_a == self.score_b:
-            self.in_overtime = True
-            self.period = 4
-            yield {
-                "type": "overtime_start", "period": 4, "minute": 0,
-                "text": ("⚡ <b>ОВЕРТАЙМ 3 НА 3!</b>\n\n"
-                         "Играем 5 минут до первого гола."),
-                "score_a": self.score_a, "score_b": self.score_b,
-            }
-            yield from self._run_overtime()
-            self.in_overtime = False
+        # --- буллиты
+        if self.score[self.home["name"]] == self.score[self.away["name"]]:
+            self._shootout()
 
-        # --- буллиты ---
-        if self.score_a == self.score_b:
-            yield from self._run_shootout()
+        self.winner = (self.shootout or {}).get("winner") or max(
+            self.score, key=lambda n: self.score[n])
 
-        # --- финал ---
-        self.finished = True
-        if self.score_a > self.score_b or self.shootout_a > self.shootout_b:
-            self.winner = self.name_a
-        else:
-            self.winner = self.name_b
-        yield {
-            "type": "final", "period": self.period, "minute": 0,
-            "text": (f"🏁 <b>МАТЧ ОКОНЧЕН!</b>\n\n"
-                     f"📊 Финальный счёт: {self._score_str()}\n"
-                     f"🏆 Победитель: <b>{self.winner}</b>"),
-            "score_a": self.score_a, "score_b": self.score_b,
-        }
+    # ------------------------------------------------------------------ буллиты
+    def _shootout(self):
+        home_name, away_name = self.home["name"], self.away["name"]
+        goals = {home_name: 0, away_name: 0}
+        self._events.append({
+            "type": "period",
+            "text": (f"🥊 <b>БУЛЛИТЫ!</b>\n\n"
+                     f"По {SHOOTOUT_ROUNDS} броска каждой команде."),
+        })
 
-    def _run_overtime(self) -> Iterator[Dict]:
-        for minute in range(1, 6):
-            self.minute = minute
-            side = "a" if self.rng.random() < self._attack_weight("a") else "b"
-            other = "b" if side == "a" else "a"
-            attacker = self._skater(side)
-            goalie = self._goalie(other)
-            lines = [f"{minute}' {self._team_name(side)} атакует; шайба у {self._pname(attacker)}"]
-            if self.rng.random() < self._scaled_chance(side, attacker, goalie, None) * 1.6:
-                self._add_goal(side, attacker)
-                lines.append(f"{minute}' 🥅 <b>ЗОЛОТОЙ ГОЛ!</b> {self._pname(attacker)} забивает!")
-                yield {"type": "episode", "period": 4, "minute": minute, "index": minute,
-                       "total": 5, "lines": lines, "text": "\n".join(lines),
-                       "score_a": self.score_a, "score_b": self.score_b}
-                return
-            lines.append(f"{minute}' 🎯 Бросок — вратарь спасает")
-            yield {"type": "episode", "period": 4, "minute": minute, "index": minute,
-                   "total": 5, "lines": lines, "text": "\n".join(lines),
-                   "score_a": self.score_a, "score_b": self.score_b}
-
-    def _run_shootout(self) -> Iterator[Dict]:
-        self.in_shootout = True
-        yield {"type": "shootout_start", "period": 4, "minute": 0,
-               "text": "⚡ <b>СЕРИЯ БУЛЛИТОВ!</b>", "score_a": self.score_a, "score_b": self.score_b}
-        for i in range(1, 4):
-            for side in ("a", "b"):
-                attacker = self._skater(side)
-                goalie = self._goalie("b" if side == "a" else "a")
-                # шанс буллита зависит от силы команды
-                base = 0.30 + (self.p_win_a - 0.5) * 0.30
-                success = self.rng.random() < (base if side == "a" else 0.60 - base)
-                if success:
-                    if side == "a":
-                        self.shootout_a += 1
-                    else:
-                        self.shootout_b += 1
-                    text = f"🎯 Буллит {i}: {self._pname(attacker)} ({self._team_name(side)}) — ГОЛ!"
+        round_no = 0
+        decided = False
+        while not decided:
+            round_no += 1
+            for team, opp in ((self.home, self.away), (self.away, self.home)):
+                shooter = _pick(team, "нападающий")
+                goalie = _pick(opp, "вратарь")
+                chance = 0.30 + (_player_rating(shooter) - _player_rating(goalie)) / 200
+                chance = max(0.15, min(0.65, chance))
+                if random.random() < chance:
+                    goals[team["name"]] += 1
+                    line = (f"🎯 Буллит {round_no}: {_full_name(shooter)} "
+                            f"({team['name']}) — <b>ГОЛ!</b>")
                 else:
-                    text = f"❌ Буллит {i}: {self._pname(attacker)} ({self._team_name(side)}) — мимо"
-                yield {"type": "episode", "period": 4, "minute": 0, "index": i, "total": 3,
-                       "lines": [text], "text": text,
-                       "score_a": self.score_a, "score_b": self.score_b}
-        yield {"type": "episode", "period": 4, "minute": 0, "index": 3, "total": 3,
-               "lines": [f"🏆 Буллиты: {self.shootout_a} - {self.shootout_b}"],
-               "text": f"🏆 <b>Буллиты: {self.shootout_a} - {self.shootout_b}</b>",
-               "score_a": self.score_a, "score_b": self.score_b}
-        self.in_shootout = False
+                    line = (f"🧤 Буллит {round_no}: {_full_name(shooter)} "
+                            f"({team['name']}) — вратарь {_full_name(goalie)} спасает!")
 
-    # ------------------------------------------------------------ итоги
+                self._events.append({
+                    "type": "shootout",
+                    "text": (f"{line}\n"
+                             f"Счёт буллитов: {home_name} {goals[home_name]} : "
+                             f"{goals[away_name]} {away_name}"),
+                })
+
+            # решение — только после того, как обе команды сделали бросок
+            if round_no >= SHOOTOUT_ROUNDS and goals[home_name] != goals[away_name]:
+                decided = True
+
+        winner = home_name if goals[home_name] > goals[away_name] else away_name
+        self.shootout = {"home": goals[home_name], "away": goals[away_name],
+                         "winner": winner}
+        self._events.append({
+            "type": "shootout",
+            "text": (f"🏆 <b>ПОБЕДА ПО БУЛЛИТАМ!</b>\n"
+                     f"{winner} выигрывает серию "
+                     f"{goals[home_name]} : {goals[away_name]}"),
+        })
+
+    # ------------------------------------------------------------------ выдача
+    def run(self):
+        for ev in self._events:
+            yield ev
+
     def summary(self) -> str:
-        text = f"🏒 <b>ИТОГИ МАТЧА</b>\n\n"
-        text += f"⚔️ {self.name_a} vs {self.name_b}\n"
-        text += f"📊 <b>{self.score_a} - {self.score_b}</b>\n"
-        if self.shootout_a or self.shootout_b:
-            text += f"🎯 Буллиты: {self.shootout_a} - {self.shootout_b}\n"
-        text += f"\n🏆 Победитель: <b>{self.winner}</b>\n"
-        text += f"\n📈 Рейтинг команд:\n• {self.name_a}: {self.rating_a}\n• {self.name_b}: {self.rating_b}\n"
-        if self.goals:
-            text += "\n🥅 <b>Заброшенные шайбы:</b>\n"
-            for g in self.goals:
-                p = self._pname(g["player"])
-                text += f"• {g['minute']}' {p} ({self._team_name(g['side'])})\n"
-        return text
+        h, a = self.home["name"], self.away["name"]
+        lines = [
+            "🏁 <b>МАТЧ ЗАВЕРШЁН!</b>",
+            "",
+            f"{self.home['emoji']} <b>{h}</b> {self.score[h]} : {self.score[a]} "
+            f"<b>{a}</b> {self.away['emoji']}",
+        ]
+        if self.shootout:
+            lines.append(f"🥊 Буллиты: {self.shootout['home']} : {self.shootout['away']}")
+        if self.overtime:
+            lines.append("🔥 Овертайм: 5 минут, 3 на 3")
+        lines += [
+            "",
+            f"📊 Броски: {self.shots[h]} — {self.shots[a]}",
+            f"🏆 Победитель: <b>{self.winner}</b>",
+        ]
+        return "\n".join(lines)

@@ -487,7 +487,9 @@ async def run_match(chat_id: int, uid: int, my_team: dict, opp_team: dict, user:
                     chat_id,
                     f"⏸️ <b>ПЕРЕРЫВ {mins} МИНУТ</b>\n\nМатч продолжится автоматически.")
                 await asyncio.sleep(BREAK_SECONDS)
-
+            elif etype == "shootout":
+                await bot.send_message(chat_id, ev["text"])
+                await asyncio.sleep(3)
             else:
                 await bot.send_message(chat_id, ev["text"])
                 await asyncio.sleep(3)
