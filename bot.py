@@ -17,7 +17,7 @@ import duel_math
 import game
 import storage
 from config import (BOT_TOKEN, BREAK_SECONDS, EPISODE_DELAY_SECONDS,
-                    PERIOD_SECONDS, VIRTUAL_MINUTES)
+                    MINUTE_DELAY_SECONDS, PERIOD_SECONDS, VIRTUAL_MINUTES)
 from leagues import LEAGUES, LEAGUE_ORDER, available_leagues
 from match import MatchEngine
 
@@ -469,17 +469,20 @@ async def cb_match_start(call: CallbackQuery):
 
 
 async def run_match(chat_id: int, uid: int, my_team: dict, opp_team: dict, user: dict):
-    """Проигрывает матч в реальном времени, без кнопок."""
+    """Проигрывает матч в реальном времени: минута за минутой."""
     engine = MatchEngine(my_team, opp_team)
-    interval = EPISODE_DELAY_SECONDS
     try:
         for ev in engine.run():
             etype = ev["type"]
 
             if etype == "episode":
-                header = f"🏒 <b>Эпизод {ev['index']}/{ev['total']} · {ev['minute']}'</b>\n\n"
-                await bot.send_message(chat_id, header + ev["text"])
-                await asyncio.sleep(interval)
+                await bot.send_message(
+                    chat_id, f"⏳ <b>Начался эпизод {ev['index']}!</b>")
+                await asyncio.sleep(1)
+
+            elif etype == "minute":
+                await bot.send_message(chat_id, ev["text"])
+                await asyncio.sleep(MINUTE_DELAY_SECONDS)
 
             elif etype == "break":
                 mins = int(round(BREAK_SECONDS / 60))
@@ -487,18 +490,19 @@ async def run_match(chat_id: int, uid: int, my_team: dict, opp_team: dict, user:
                     chat_id,
                     f"⏸️ <b>ПЕРЕРЫВ {mins} МИНУТ</b>\n\nМатч продолжится автоматически.")
                 await asyncio.sleep(BREAK_SECONDS)
+
             elif etype == "shootout":
                 await bot.send_message(chat_id, ev["text"])
                 await asyncio.sleep(3)
-            else:
+
+            else:  # start / period
                 await bot.send_message(chat_id, ev["text"])
-                await asyncio.sleep(3)
+                await asyncio.sleep(2)
 
         # --- итоги и статистика ---
         await bot.send_message(chat_id, engine.summary())
 
         won = engine.winner == my_team["name"]
-        # Elo-рейтинг
         ra = user.get("rating", 1000)
         rb = round(game.team_rating(opp_team) * 10)
         expected = 1 / (1 + 10 ** ((rb - ra) / 400))
