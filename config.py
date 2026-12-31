@@ -22,7 +22,7 @@ BOT_TOKEN = get_token()
 # Период идёт 20 минут реального времени, перерыв между периодами — 15 минут.
 # Для локальных тестов можно поставить 0.02 и 0.02 (≈1.2 сек).
 PERIOD_SECONDS = float(os.getenv("PERIOD_SECONDS", "1200"))
-BREAK_SECONDS = float(os.getenv("BREAK_SECONDS", "900"))
+BREAK_SECONDS = float(os.getenv("BREAK_SECONDS", "35"))
 OVERTIME_SECONDS = float(os.getenv("OVERTIME_SECONDS", "300"))
 
 # «Виртуальные» минуты периода, между которыми распределяются эпизоды
